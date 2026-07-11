@@ -1,9 +1,13 @@
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from .quaternion import q_exp, q_inv, q_log, q_mul, q_normalize
+
+if TYPE_CHECKING:
+    from .heat_kernel_table import SU2HeatKernelTable
 
 
 @dataclass(frozen=True)
@@ -114,20 +118,30 @@ def brownian_forward_heat_target(
     t_idx: torch.Tensor,
     schedule: DiffusionSchedule,
     n_terms: int = 128,
+    table: "SU2HeatKernelTable | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply Brownian-product forward noising and return the heat-kernel target."""
-    betas, _, _ = schedule.tensors(q0.device)
-    qt = q0.clone()
+    """Sample the forward marginal directly and return the heat-kernel score target.
 
-    for s in range(schedule.T):
-        active = t_idx > s
-        if active.any():
-            n_active = active.sum().item()
-            x = torch.randn(n_active, 3, device=q0.device)
-            inc = q_exp(torch.sqrt(betas[s]) * x)
-            qt[active] = q_mul(qt[active], inc)
+    Rather than stepping through all ``schedule.T`` Brownian increments on every
+    call, ``theta`` is drawn in one shot from precomputed empirical quantiles of
+    the forward marginal at ``t_idx`` (see ``heat_kernel_table.SU2HeatKernelTable``,
+    which builds those quantiles by running this same loop once up front over a
+    large particle batch), paired with a uniform direction on S^2 -- the
+    composition of many independent isotropic increments is itself isotropic, so
+    axis and angle are independent. Pass a pre-built ``table`` to avoid rebuilding
+    it on every call (e.g. once per training run).
+    """
+    if table is None:
+        from .heat_kernel_table import SU2HeatKernelTable
 
-    qt = q_normalize(qt)
+        table = SU2HeatKernelTable.build(schedule, device=q0.device, n_terms=n_terms)
+
+    theta = table.sample_theta(t_idx).to(q0.dtype)
+    direction = torch.randn(q0.shape[0], 3, device=q0.device, dtype=q0.dtype)
+    direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    xi = theta.unsqueeze(-1) * direction
+
+    qt = q_normalize(q_mul(q0, q_exp(xi)))
     eps_target = heat_epsilon_target(q0, qt, t_idx, schedule=schedule, n_terms=n_terms)
 
     return qt, eps_target
