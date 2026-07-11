@@ -5,6 +5,7 @@ import torch
 from .data import BlobConfig, DataConfig, centers_for_config, sample_clean
 from .diagnostics import wasserstein_1d
 from .diffusion import DiffusionSchedule, brownian_forward_heat_target
+from .heat_kernel_table import SU2HeatKernelTable
 from .quaternion import sample_haar
 from .viz import nearest_center_dist
 
@@ -44,6 +45,7 @@ def diagnose_forward_process(
     norm_errors = []
     final_qt = None
     final_target = None
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=n_terms)
 
     for timestep in timesteps:
         t_idx = torch.full((batch_size,), timestep, device=device, dtype=torch.long)
@@ -52,6 +54,7 @@ def diagnose_forward_process(
             t_idx,
             schedule=schedule,
             n_terms=n_terms,
+            table=table,
         )
         mean_distances.append(nearest_center_dist(qt, centers=centers).mean().item())
         norm_errors.append((qt.norm(dim=-1) - 1.0).abs().mean().item())
