@@ -8,6 +8,7 @@ from tqdm.auto import tqdm
 from .data import DataConfig, center_names_for_config, centers_for_config
 from .device import get_default_device
 from .diffusion import DiffusionSchedule, brownian_forward_heat_target
+from .heat_kernel_table import SU2HeatKernelTable
 from .model import (
     CircuitDenoiser,
     SlotwiseTargetConditionedCircuitDenoiser,
@@ -219,6 +220,7 @@ def circuit_forward_heat_target(
     t_idx: torch.Tensor,
     schedule: DiffusionSchedule,
     n_terms: int = 128,
+    table: SU2HeatKernelTable | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if q0_stack.ndim != 3 or q0_stack.shape[-1] != 4:
         raise ValueError("q0_stack must have shape (batch, n_slots, 4)")
@@ -226,7 +228,9 @@ def circuit_forward_heat_target(
     batch_size, n_slots, _ = q0_stack.shape
     flat_q0 = q0_stack.reshape(batch_size * n_slots, 4)
     flat_t = t_idx.repeat_interleave(n_slots)
-    flat_qt, flat_eps = brownian_forward_heat_target(flat_q0, flat_t, schedule=schedule, n_terms=n_terms)
+    flat_qt, flat_eps = brownian_forward_heat_target(
+        flat_q0, flat_t, schedule=schedule, n_terms=n_terms, table=table
+    )
     return flat_qt.reshape(batch_size, n_slots, 4), flat_eps.reshape(batch_size, n_slots, 3)
 
 
@@ -262,6 +266,7 @@ def train_circuit_heat_kernel_model(
     model = CircuitDenoiser(T=schedule.T, hidden=train_config.hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
 
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
@@ -282,6 +287,7 @@ def train_circuit_heat_kernel_model(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx)
@@ -322,6 +328,7 @@ def train_circuit_heat_kernel_model_on_stacks(
     model = CircuitDenoiser(T=schedule.T, n_slots=solution_stacks.shape[1], hidden=train_config.hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
 
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
@@ -343,6 +350,7 @@ def train_circuit_heat_kernel_model_on_stacks(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx)
@@ -393,6 +401,7 @@ def train_target_conditioned_circuit_heat_kernel_model(
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
 
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
@@ -415,6 +424,7 @@ def train_target_conditioned_circuit_heat_kernel_model(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, features)
@@ -453,6 +463,7 @@ def train_target_conditioned_circuit_heat_kernel_model_synthetic(
     model = TargetConditionedCircuitDenoiser(T=schedule.T, hidden=train_config.hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
 
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
@@ -480,6 +491,7 @@ def train_target_conditioned_circuit_heat_kernel_model_synthetic(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, features)
@@ -522,6 +534,7 @@ def train_target_label_conditioned_circuit_heat_kernel_model_synthetic(
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
 
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
@@ -549,6 +562,7 @@ def train_target_label_conditioned_circuit_heat_kernel_model_synthetic(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, features, slot_labels)

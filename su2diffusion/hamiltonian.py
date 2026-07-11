@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from .circuit import CircuitExperimentConfig, CircuitTrainConfig, circuit_forward_heat_target
 from .diffusion import DiffusionSchedule
+from .heat_kernel_table import SU2HeatKernelTable
 from .model import (
     HamiltonianSkeletonSelector,
     SkeletonConditionedCircuitTokenDenoiser,
@@ -2703,6 +2704,7 @@ def estimate_hamiltonian_denoise_target_scale(
 
     device = torch.device(device) if device is not None else dataset.stacks.device
     stacks = q_normalize(dataset.stacks.to(device=device))
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=n_terms)
     sq_means = []
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
@@ -2719,6 +2721,7 @@ def estimate_hamiltonian_denoise_target_scale(
                 t_idx,
                 schedule=schedule,
                 n_terms=n_terms,
+                table=table,
             )
             sq_means.append(eps_target.square().mean())
     scale = torch.stack(sq_means).mean().sqrt().item()
@@ -2758,6 +2761,7 @@ def train_hamiltonian_conditioned_circuit_diffusion(
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
 
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         from tqdm.auto import tqdm
@@ -2781,6 +2785,7 @@ def train_hamiltonian_conditioned_circuit_diffusion(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, batch_features)
@@ -2834,6 +2839,7 @@ def train_hamiltonian_skeleton_conditioned_circuit_diffusion(
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
 
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         from tqdm.auto import tqdm
@@ -2858,6 +2864,7 @@ def train_hamiltonian_skeleton_conditioned_circuit_diffusion(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, batch_features, batch_labels)
@@ -2908,6 +2915,7 @@ def train_hamiltonian_slotwise_circuit_diffusion(
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
 
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         from tqdm.auto import tqdm
@@ -2931,6 +2939,7 @@ def train_hamiltonian_slotwise_circuit_diffusion(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, batch_features)
@@ -2981,6 +2990,7 @@ def train_hamiltonian_token_circuit_diffusion(
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
 
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         from tqdm.auto import tqdm
@@ -3004,6 +3014,7 @@ def train_hamiltonian_token_circuit_diffusion(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
 
         eps_pred = model(qt_stack, t_idx, batch_features)
@@ -3064,6 +3075,7 @@ def train_skeleton_conditioned_hamiltonian_token_diffusion(
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_config.lr, weight_decay=train_config.weight_decay)
 
     losses: list[float] = []
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         from tqdm.auto import tqdm
@@ -3089,6 +3101,7 @@ def train_skeleton_conditioned_hamiltonian_token_diffusion(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
             qt_stack = torch.where(batch_mask[:, :, None], qt_stack, identity[None, None, :])
             eps_target = eps_target * batch_mask[:, :, None].to(dtype=eps_target.dtype)
@@ -5197,6 +5210,7 @@ def evaluate_hamiltonian_conditioned_denoising(
         raise ValueError(f"Model expects {model.target_dim} Hamiltonian features, got {features.shape[1]}")
 
     _, _, sigmas = schedule.tensors(device)
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=n_terms)
     rows = []
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
@@ -5207,6 +5221,7 @@ def evaluate_hamiltonian_conditioned_denoising(
                 t_idx,
                 schedule=schedule,
                 n_terms=n_terms,
+                table=table,
             )
             eps_pred = _predict_hamiltonian_eps(model, qt_stack, t_idx, features)
 
@@ -5263,6 +5278,7 @@ def evaluate_hamiltonian_skeleton_conditioned_denoising(
         raise ValueError("slot labels are outside model label range")
 
     _, _, sigmas = schedule.tensors(device)
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=n_terms)
     rows = []
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
@@ -5273,6 +5289,7 @@ def evaluate_hamiltonian_skeleton_conditioned_denoising(
                 t_idx,
                 schedule=schedule,
                 n_terms=n_terms,
+                table=table,
             )
             eps_pred = _predict_hamiltonian_skeleton_eps(model, qt_stack, t_idx, features, slot_labels)
 
