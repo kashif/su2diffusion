@@ -94,6 +94,9 @@ def test_table_disk_cache_round_trips(tmp_path):
     cached_files = list(tmp_path.glob("*.npz"))
     assert len(cached_files) == 1
 
+    # Bypass the in-process memo so this actually exercises the on-disk load path,
+    # not just the (separately tested) in-memory cache.
+    SU2HeatKernelTable.clear_cache()
     loaded = SU2HeatKernelTable.build(
         schedule,
         device="cpu",
@@ -105,6 +108,28 @@ def test_table_disk_cache_round_trips(tmp_path):
     )
     assert torch.equal(built.theta_quantiles, loaded.theta_quantiles)
     assert torch.equal(built.score_scale, loaded.score_scale)
+
+
+def test_build_memoizes_in_process_for_repeated_calls():
+    # A multi-seed sweep calling a train_*/evaluate_* helper once per seed builds the
+    # table with identical parameters every time; repeated calls should reuse it rather
+    # than repeating the particle simulation.
+    SU2HeatKernelTable.clear_cache()
+    schedule = DiffusionSchedule(T=6, beta_start=1e-4, beta_end=0.01)
+
+    first = SU2HeatKernelTable.build(schedule, device="cpu", n_particles=500, num_quantiles=64, n_terms=8)
+    second = SU2HeatKernelTable.build(schedule, device="cpu", n_particles=500, num_quantiles=64, n_terms=8)
+    assert first is second
+
+    third = SU2HeatKernelTable.build(
+        schedule, device="cpu", n_particles=500, num_quantiles=64, n_terms=8, overwrite_cache=True
+    )
+    assert third is not first
+
+    SU2HeatKernelTable.clear_cache()
+    fourth = SU2HeatKernelTable.build(schedule, device="cpu", n_particles=500, num_quantiles=64, n_terms=8)
+    assert fourth is not first
+    assert fourth is not third
 
 
 def test_get_score_scale_indexes_by_timestep():

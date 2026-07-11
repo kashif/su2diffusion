@@ -14,10 +14,15 @@ directly from those precomputed quantiles instead of stepping through the full
 simulation, this is guaranteed to match its distribution (up to Monte Carlo
 error controlled by the particle count), with no separate analytic derivation
 of the marginal density required.
+
+``SU2HeatKernelTable.build`` also memoizes in-process (see ``_TABLE_CACHE``): a
+multi-seed sweep that calls a train_*/evaluate_* helper once per seed with the
+same schedule only pays the particle-simulation cost on the first call.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +31,14 @@ import torch
 
 from .diffusion import DiffusionSchedule, su2_heat_kernel_radial_score
 from .quaternion import q_exp, q_log, q_mul, q_normalize
+
+# In-process memoization on top of the (optional) on-disk cache: repeated calls with
+# the same schedule/build parameters -- e.g. a multi-seed training sweep that calls a
+# train_*/evaluate_* helper once per seed -- reuse the already-built table instead of
+# repeating the particle simulation every call.
+_TABLE_CACHE: dict[tuple, "SU2HeatKernelTable"] = {}
+_TABLE_CACHE_LOCK = threading.Lock()
+_TABLE_CACHE_MAX_ENTRIES = 32
 
 
 def _cache_filename(
@@ -65,6 +78,59 @@ class SU2HeatKernelTable:
         seed: int | None = None,
         cache_dir: str | Path | None = None,
         overwrite_cache: bool = False,
+    ) -> SU2HeatKernelTable:
+        resolved_device = torch.device(device)
+        key = (
+            schedule,
+            resolved_device,
+            n_particles,
+            num_quantiles,
+            n_terms,
+            seed,
+            str(cache_dir) if cache_dir is not None else None,
+        )
+
+        if not overwrite_cache:
+            with _TABLE_CACHE_LOCK:
+                cached = _TABLE_CACHE.get(key)
+            if cached is not None:
+                return cached
+
+        table = cls._build_uncached(
+            schedule,
+            resolved_device,
+            n_particles,
+            num_quantiles,
+            n_terms,
+            seed,
+            cache_dir,
+            overwrite_cache,
+        )
+
+        with _TABLE_CACHE_LOCK:
+            if key not in _TABLE_CACHE and len(_TABLE_CACHE) >= _TABLE_CACHE_MAX_ENTRIES:
+                _TABLE_CACHE.pop(next(iter(_TABLE_CACHE)))
+            _TABLE_CACHE[key] = table
+
+        return table
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Drop all in-process memoized tables (does not touch any on-disk cache)."""
+        with _TABLE_CACHE_LOCK:
+            _TABLE_CACHE.clear()
+
+    @classmethod
+    def _build_uncached(
+        cls,
+        schedule: DiffusionSchedule,
+        device: torch.device | str,
+        n_particles: int,
+        num_quantiles: int,
+        n_terms: int,
+        seed: int | None,
+        cache_dir: str | Path | None,
+        overwrite_cache: bool,
     ) -> SU2HeatKernelTable:
         cache_path = None
         if cache_dir is not None:
