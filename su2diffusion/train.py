@@ -7,6 +7,7 @@ from tqdm.auto import tqdm
 from .data import BlobConfig, DataConfig, centers_for_config, sample_clean
 from .device import get_default_device
 from .diffusion import DiffusionSchedule, brownian_forward_heat_target
+from .heat_kernel_table import SU2HeatKernelTable
 from .model import SU2Denoiser
 
 
@@ -52,6 +53,11 @@ def train_heat_kernel_model(
     )
     losses: list[float] = []
 
+    # Built once and reused for every step instead of stepping through the full
+    # schedule on every call; also supplies the per-timestep score scale used to
+    # balance the loss below (see heat_kernel_table.SU2HeatKernelTable).
+    table = SU2HeatKernelTable.build(schedule, device=device, n_terms=train_config.n_terms)
+
     iterator = range(1, train_config.num_steps + 1)
     if show_progress:
         iterator = tqdm(iterator, desc="Training heat-kernel target", dynamic_ncols=True)
@@ -70,10 +76,12 @@ def train_heat_kernel_model(
                 t_idx,
                 schedule=schedule,
                 n_terms=train_config.n_terms,
+                table=table,
             )
+            scale = table.get_score_scale(t_idx).clamp_min(1e-4).unsqueeze(-1)
 
         eps_pred = model(qt, t_idx, labels=labels if train_config.conditional else None)
-        loss = F.mse_loss(eps_pred, eps_target)
+        loss = F.mse_loss(eps_pred / scale, eps_target / scale)
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
