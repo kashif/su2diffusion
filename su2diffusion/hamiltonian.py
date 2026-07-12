@@ -1232,6 +1232,13 @@ def _differentiable_unitary_fidelity(unitary: torch.Tensor, target: torch.Tensor
     return overlap.real.clamp(0.0, 1.0)
 
 
+def _batched_differentiable_unitary_fidelity(unitaries: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Per-sample fidelity between a batch of unitaries and a batch of (possibly distinct) targets."""
+    dim = unitaries.shape[-1]
+    overlap = torch.einsum("nij,nij->n", targets.conj(), unitaries).abs() / dim
+    return overlap.real.clamp(0.0, 1.0)
+
+
 def refine_three_qubit_template_candidate(
     local_gates: torch.Tensor,
     candidate: SynthesisCandidate,
@@ -3155,6 +3162,8 @@ def sample_hamiltonian_conditioned_circuit_reverse(
     n_samples_per_target: int = 1000,
     eta: float = 1.0,
     guidance_scale: float = 1.0,
+    reward_guidance_scale: float = 0.0,
+    entangler: str = "cz",
     device: torch.device | str | None = None,
     max_batch_size: int | None = 8192,
     show_progress: bool = False,
@@ -3177,7 +3186,13 @@ def sample_hamiltonian_conditioned_circuit_reverse(
 
     betas, _, sigmas = schedule.tensors(device)
 
-    def sample_chunk(features: torch.Tensor) -> torch.Tensor:
+    target_unitaries = None
+    entangler_unitary = None
+    if reward_guidance_scale > 0.0:
+        target_unitaries = torch.stack([t.unitary for t in targets]).to(device=device, dtype=torch.complex64)
+        entangler_unitary = two_qubit_gate(entangler, device=device)
+
+    def sample_chunk(features: torch.Tensor, unitaries: torch.Tensor | None) -> torch.Tensor:
         n_chunk = features.shape[0]
         q_stack = sample_haar(n_chunk * n_slots, device=device).reshape(n_chunk, n_slots, 4)
         for s in reversed(range(schedule.T)):
@@ -3197,6 +3212,27 @@ def sample_hamiltonian_conditioned_circuit_reverse(
                 drift_norm = drift.norm(dim=-1, keepdim=True)
                 drift = drift * (max_step / drift_norm.clamp_min(max_step))
 
+            if reward_guidance_scale > 0.0:
+                # Reward-tilted steering: bias the reverse step toward higher target fidelity
+                # using the gradient of a differentiable proxy at a cheap single-step "denoised"
+                # estimate, evaluated in the same left tangent-space frame as the score-based
+                # drift above (so the two terms are directly additive) -- reference: reward/
+                # classifier-guided diffusion sampling, adapted here to steer toward a fidelity
+                # reward instead of reweighting toward an unbiased equilibrium ensemble.
+                with torch.enable_grad():
+                    q0_hat = q_mul(q_stack.detach(), q_exp(-sigma * eps_pred.detach()))
+                    xi = torch.zeros(n_chunk, n_slots, 3, device=device, requires_grad=True)
+                    perturbed = q_normalize(q_mul(q0_hat, q_exp(xi)))
+                    unitary = compose_local_entangler_chain_units(quaternion_to_unitary(perturbed), entangler_unitary)
+                    fidelity = _batched_differentiable_unitary_fidelity(unitary, unitaries)
+                    (reward_grad,) = torch.autograd.grad(fidelity.sum(), xi)
+
+                reward_step = reward_guidance_scale * reward_grad
+                max_step = math.pi / 2
+                reward_step_norm = reward_step.norm(dim=-1, keepdim=True)
+                reward_step = reward_step * (max_step / reward_step_norm.clamp_min(max_step))
+                drift = drift + reward_step
+
             if s > 0 and eta > 0:
                 noise = eta * torch.sqrt(beta) * torch.randn(n_chunk, n_slots, 3, device=device)
             else:
@@ -3204,7 +3240,7 @@ def sample_hamiltonian_conditioned_circuit_reverse(
 
             q_stack = q_mul(q_stack, q_exp(drift + noise))
             q_stack = q_normalize(q_stack)
-        return q_stack
+        return q_stack.detach()
 
     chunk_size = n_total if max_batch_size is None else min(max_batch_size, n_total)
     chunks = range(0, n_total, chunk_size)
@@ -3223,7 +3259,8 @@ def sample_hamiltonian_conditioned_circuit_reverse(
         end = min(start + chunk_size, n_total)
         flat_ids = torch.arange(start, end, device=device)
         target_ids = torch.div(flat_ids, n_samples_per_target, rounding_mode="floor")
-        sampled_chunks.append(sample_chunk(target_features[target_ids]))
+        chunk_unitaries = target_unitaries[target_ids] if target_unitaries is not None else None
+        sampled_chunks.append(sample_chunk(target_features[target_ids], chunk_unitaries))
 
     q_stack = torch.cat(sampled_chunks, dim=0)
     return q_stack.reshape(n_targets, n_samples_per_target, n_slots, 4)
@@ -3352,6 +3389,7 @@ def run_hamiltonian_conditioned_diffusion_benchmark(
     entangler: str = "cz",
     top_k: int = 5,
     guidance_scale: float = 1.0,
+    reward_guidance_scale: float = 0.0,
 ) -> HamiltonianConditionedDiffusionResult:
     from .circuit import get_circuit_experiment_config, synthesize_unitary_from_circuit_stack_report
 
@@ -3375,6 +3413,8 @@ def run_hamiltonian_conditioned_diffusion_benchmark(
         n_samples_per_target=config.sample_count,
         eta=config.eta,
         guidance_scale=guidance_scale,
+        reward_guidance_scale=reward_guidance_scale,
+        entangler=entangler,
         device=device,
         show_progress=show_progress,
         progress_desc="Sampling Hamiltonian-conditioned proposals",

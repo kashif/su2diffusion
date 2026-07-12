@@ -1198,6 +1198,81 @@ def test_hamiltonian_conditioned_circuit_diffusion_classifier_free_guidance_smok
     assert result.generated_by_target.shape == (2, 3, 6, 4)
 
 
+def test_hamiltonian_conditioned_circuit_diffusion_reward_guidance_smoke():
+    data_config = DataConfig(kind="clifford")
+    centers = centers_for_config(data_config, device="cpu")
+    labels = center_names_for_config(data_config)
+    targets = make_random_pauli_hamiltonian_targets(
+        n_targets=2,
+        terms=("XI", "IZ", "XX", "ZZ"),
+        coefficient_scale=0.15,
+        time=0.4,
+        seed=31,
+    )
+    dataset = generate_hamiltonian_solution_dataset(
+        targets,
+        clifford_gates=centers,
+        clifford_labels=labels,
+        generated_gates=centers,
+        generated_labels=labels,
+        n_random_candidates=16,
+        n_analytic_gates=8,
+        n_haar_gates=8,
+        top_k=1,
+        refinement_steps=2,
+        refinement_lr=0.02,
+        seed=32,
+    )
+    schedule = DiffusionSchedule(T=4, beta_start=1e-4, beta_end=0.005, kind="linear")
+
+    model, _ = train_hamiltonian_conditioned_circuit_diffusion(
+        dataset,
+        train_config=CircuitTrainConfig(batch_size=4, num_steps=2, hidden=16, n_terms=4),
+        schedule=schedule,
+        device="cpu",
+        show_progress=False,
+    )
+    # Training's own last backward() legitimately leaves .grad populated; snapshot it so we
+    # can confirm sampling doesn't touch it, rather than asserting it's None.
+    param_grads_before = [None if p.grad is None else p.grad.clone() for p in model.parameters()]
+
+    unguided = sample_hamiltonian_conditioned_circuit_reverse(
+        model, schedule, targets, n_samples_per_target=2, eta=0.0, reward_guidance_scale=0.0, device="cpu"
+    )
+    guided = sample_hamiltonian_conditioned_circuit_reverse(
+        model, schedule, targets, n_samples_per_target=2, eta=0.0, reward_guidance_scale=0.5, device="cpu"
+    )
+    for samples in (unguided, guided):
+        assert samples.shape == (2, 2, 6, 4)
+        assert torch.isfinite(samples).all()
+        assert torch.allclose(samples.norm(dim=-1), torch.ones(2, 2, 6), atol=1e-4)
+    assert not torch.equal(unguided, guided)
+    # Reward-guided sampling computes gradients w.r.t. a local tangent perturbation, never
+    # w.r.t. the model's own parameters -- confirm sampling left every param's .grad untouched.
+    for p, grad_before in zip(model.parameters(), param_grads_before):
+        if grad_before is None:
+            assert p.grad is None
+        else:
+            assert torch.equal(p.grad, grad_before)
+
+    result = run_hamiltonian_conditioned_diffusion_benchmark(
+        dataset,
+        eval_targets=targets,
+        config=CircuitExperimentConfig(
+            name="test-hamiltonian-conditioned-reward",
+            schedule=schedule,
+            train=CircuitTrainConfig(batch_size=4, num_steps=2, hidden=16, n_terms=4),
+            sample_count=3,
+            eta=0.0,
+        ),
+        device="cpu",
+        show_progress=False,
+        top_k=1,
+        reward_guidance_scale=0.5,
+    )
+    assert result.generated_by_target.shape == (2, 3, 6, 4)
+
+
 def test_hamiltonian_conditioned_overfit_diagnostic_smoke(capsys):
     data_config = DataConfig(kind="clifford")
     centers = centers_for_config(data_config, device="cpu")
