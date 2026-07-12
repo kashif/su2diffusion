@@ -1132,6 +1132,72 @@ def test_hamiltonian_conditioned_circuit_diffusion_smoke(capsys):
     assert "conditioned" in captured
 
 
+def test_hamiltonian_conditioned_circuit_diffusion_classifier_free_guidance_smoke():
+    data_config = DataConfig(kind="clifford")
+    centers = centers_for_config(data_config, device="cpu")
+    labels = center_names_for_config(data_config)
+    targets = make_random_pauli_hamiltonian_targets(
+        n_targets=2,
+        terms=("XI", "IZ", "XX", "ZZ"),
+        coefficient_scale=0.15,
+        time=0.4,
+        seed=31,
+    )
+    dataset = generate_hamiltonian_solution_dataset(
+        targets,
+        clifford_gates=centers,
+        clifford_labels=labels,
+        generated_gates=centers,
+        generated_labels=labels,
+        n_random_candidates=16,
+        n_analytic_gates=8,
+        n_haar_gates=8,
+        top_k=1,
+        refinement_steps=2,
+        refinement_lr=0.02,
+        seed=32,
+    )
+    schedule = DiffusionSchedule(T=4, beta_start=1e-4, beta_end=0.005, kind="linear")
+
+    model, losses = train_hamiltonian_conditioned_circuit_diffusion(
+        dataset,
+        train_config=CircuitTrainConfig(batch_size=4, num_steps=2, hidden=16, n_terms=4, cond_dropout_prob=0.5),
+        schedule=schedule,
+        device="cpu",
+        show_progress=False,
+    )
+    assert len(losses) == 2
+    assert not torch.equal(model.null_target_embedding, torch.zeros_like(model.null_target_embedding))
+
+    unguided = sample_hamiltonian_conditioned_circuit_reverse(
+        model, schedule, targets, n_samples_per_target=2, eta=0.0, guidance_scale=1.0, device="cpu"
+    )
+    guided = sample_hamiltonian_conditioned_circuit_reverse(
+        model, schedule, targets, n_samples_per_target=2, eta=0.0, guidance_scale=3.0, device="cpu"
+    )
+    for samples in (unguided, guided):
+        assert samples.shape == (2, 2, 6, 4)
+        assert torch.isfinite(samples).all()
+        assert torch.allclose(samples.norm(dim=-1), torch.ones(2, 2, 6), atol=1e-4)
+
+    result = run_hamiltonian_conditioned_diffusion_benchmark(
+        dataset,
+        eval_targets=targets,
+        config=CircuitExperimentConfig(
+            name="test-hamiltonian-conditioned-cfg",
+            schedule=schedule,
+            train=CircuitTrainConfig(batch_size=4, num_steps=2, hidden=16, n_terms=4, cond_dropout_prob=0.5),
+            sample_count=3,
+            eta=0.0,
+        ),
+        device="cpu",
+        show_progress=False,
+        top_k=1,
+        guidance_scale=2.0,
+    )
+    assert result.generated_by_target.shape == (2, 3, 6, 4)
+
+
 def test_hamiltonian_conditioned_overfit_diagnostic_smoke(capsys):
     data_config = DataConfig(kind="clifford")
     centers = centers_for_config(data_config, device="cpu")

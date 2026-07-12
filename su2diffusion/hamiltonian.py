@@ -2671,8 +2671,18 @@ def _predict_hamiltonian_eps(
     q_stack: torch.Tensor,
     t_idx: torch.Tensor,
     features: torch.Tensor,
+    guidance_scale: float = 1.0,
 ) -> torch.Tensor:
-    return model(q_stack, t_idx, features) * _eps_output_scale(model)
+    if guidance_scale == 1.0:
+        return model(q_stack, t_idx, features) * _eps_output_scale(model)
+
+    batch = q_stack.shape[0]
+    all_cond = torch.ones(batch, dtype=torch.bool, device=q_stack.device)
+    all_uncond = torch.zeros(batch, dtype=torch.bool, device=q_stack.device)
+    eps_cond = model(q_stack, t_idx, features, cond_mask=all_cond)
+    eps_uncond = model(q_stack, t_idx, features, cond_mask=all_uncond)
+    eps = eps_uncond + guidance_scale * (eps_cond - eps_uncond)
+    return eps * _eps_output_scale(model)
 
 
 def _predict_hamiltonian_skeleton_eps(
@@ -2787,8 +2797,11 @@ def train_hamiltonian_conditioned_circuit_diffusion(
                 n_terms=train_config.n_terms,
                 table=table,
             )
+            cond_mask = None
+            if train_config.cond_dropout_prob > 0.0:
+                cond_mask = torch.rand(train_config.batch_size, device=device) >= train_config.cond_dropout_prob
 
-        eps_pred = model(qt_stack, t_idx, batch_features)
+        eps_pred = model(qt_stack, t_idx, batch_features, cond_mask=cond_mask)
         loss = F.mse_loss(eps_pred, eps_target / target_scale)
 
         optimizer.zero_grad(set_to_none=True)
@@ -3141,6 +3154,7 @@ def sample_hamiltonian_conditioned_circuit_reverse(
     targets: list[HamiltonianTarget],
     n_samples_per_target: int = 1000,
     eta: float = 1.0,
+    guidance_scale: float = 1.0,
     device: torch.device | str | None = None,
     max_batch_size: int | None = 8192,
     show_progress: bool = False,
@@ -3168,11 +3182,20 @@ def sample_hamiltonian_conditioned_circuit_reverse(
         q_stack = sample_haar(n_chunk * n_slots, device=device).reshape(n_chunk, n_slots, 4)
         for s in reversed(range(schedule.T)):
             t_idx = torch.full((n_chunk,), s + 1, device=device, dtype=torch.long)
-            eps_pred = _predict_hamiltonian_eps(model, q_stack, t_idx, features)
+            eps_pred = _predict_hamiltonian_eps(model, q_stack, t_idx, features, guidance_scale=guidance_scale)
 
             beta = betas[s]
             sigma = sigmas[s]
             drift = -(beta / sigma.clamp_min(1e-8)) * eps_pred
+
+            if guidance_scale != 1.0:
+                # Guidance extrapolates eps_pred beyond [eps_uncond, eps_cond], and unlike
+                # Euclidean diffusion, SU(2) has bounded diameter (pi): an overshoot can wrap
+                # around the manifold instead of just landing further away, so clamp the
+                # per-step rotation magnitude as a safety margin against that failure mode.
+                max_step = math.pi / 2
+                drift_norm = drift.norm(dim=-1, keepdim=True)
+                drift = drift * (max_step / drift_norm.clamp_min(max_step))
 
             if s > 0 and eta > 0:
                 noise = eta * torch.sqrt(beta) * torch.randn(n_chunk, n_slots, 3, device=device)
@@ -3328,6 +3351,7 @@ def run_hamiltonian_conditioned_diffusion_benchmark(
     show_progress: bool = True,
     entangler: str = "cz",
     top_k: int = 5,
+    guidance_scale: float = 1.0,
 ) -> HamiltonianConditionedDiffusionResult:
     from .circuit import get_circuit_experiment_config, synthesize_unitary_from_circuit_stack_report
 
@@ -3350,6 +3374,7 @@ def run_hamiltonian_conditioned_diffusion_benchmark(
         eval_targets,
         n_samples_per_target=config.sample_count,
         eta=config.eta,
+        guidance_scale=guidance_scale,
         device=device,
         show_progress=show_progress,
         progress_desc="Sampling Hamiltonian-conditioned proposals",

@@ -46,6 +46,10 @@ class CircuitTrainConfig:
     hidden: int = 512
     n_terms: int = 128
     seed: int = 0
+    # Probability of replacing conditioning with the model's learned null embedding
+    # during training, for classifier-free guidance. 0.0 preserves prior behavior
+    # (always conditional); only consumed by denoisers that support cond_mask.
+    cond_dropout_prob: float = 0.0
 
 
 @dataclass(frozen=True)

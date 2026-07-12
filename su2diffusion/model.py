@@ -117,6 +117,11 @@ class TargetConditionedCircuitDenoiser(nn.Module):
         self.target_dim = target_dim
         self.time_dim = time_dim
 
+        # Learned stand-in for "no conditioning", used for classifier-free guidance:
+        # trained on with some probability in place of target_features so the model
+        # also learns the unconditional score, then both are combined at sample time.
+        self.null_target_embedding = nn.Parameter(torch.zeros(target_dim))
+
         self.net = nn.Sequential(
             nn.Linear(n_slots * 4 + target_dim + time_dim, hidden),
             nn.SiLU(),
@@ -127,11 +132,23 @@ class TargetConditionedCircuitDenoiser(nn.Module):
             nn.Linear(hidden, n_slots * 3),
         )
 
-    def forward(self, q_stack: torch.Tensor, t_idx: torch.Tensor, target_features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        q_stack: torch.Tensor,
+        t_idx: torch.Tensor,
+        target_features: torch.Tensor,
+        cond_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if q_stack.ndim != 3 or q_stack.shape[1:] != (self.n_slots, 4):
             raise ValueError(f"Expected q_stack with shape (batch, {self.n_slots}, 4)")
         if target_features.ndim != 2 or target_features.shape != (q_stack.shape[0], self.target_dim):
             raise ValueError(f"Expected target_features with shape (batch, {self.target_dim})")
+
+        if cond_mask is not None:
+            if cond_mask.shape != (q_stack.shape[0],):
+                raise ValueError(f"Expected cond_mask with shape ({q_stack.shape[0]},)")
+            null = self.null_target_embedding.to(dtype=target_features.dtype).expand_as(target_features)
+            target_features = torch.where(cond_mask.to(device=target_features.device)[:, None], target_features, null)
 
         t_scaled = t_idx.float() / self.T
         temb = timestep_embedding(t_scaled, self.time_dim)
