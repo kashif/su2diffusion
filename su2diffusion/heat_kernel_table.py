@@ -1,9 +1,9 @@
 """Precomputed lookup table for the SU(2) heat-kernel forward process.
 
-Mirrors the pattern used by bioemu's ``ScoreSO3``/``SO3LookupCache`` (see
-``src/bioemu/so3_sde.py`` in the parent bioemu repo): an expensive computation
-is done once, optionally cached to disk, and then reused for fast lookups at
-every training step instead of being recomputed from scratch each time.
+Mirrors the pattern used by bioemu's ``ScoreSO3``/``SO3LookupCache``: an
+expensive computation is done once, optionally cached to disk, and then
+reused for fast lookups at every training step instead of being recomputed
+from scratch each time.
 
 The table is built by running the *existing*, already-correct Brownian-product
 loop (see ``diffusion.brownian_forward_heat_target``) once over a large batch
